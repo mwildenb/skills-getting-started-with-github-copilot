@@ -1,60 +1,143 @@
-import unittest
 from copy import deepcopy
 
+import pytest
 from fastapi.testclient import TestClient
 
-from src.app import activities, app
+from src import app as app_module
 
 
-class UnregisterTests(unittest.TestCase):
-    def setUp(self):
-        original = deepcopy(activities)
-        self.addCleanup(self.restore_activities, original)
-        self.client = TestClient(app)
-        self.addCleanup(self.client.close)
-
-    def restore_activities(self, original):
-        activities.clear()
-        activities.update(original)
-
-    def test_unregister_preserves_other_participants_and_allows_signup_again(self):
-        email = activities["Chess Club"]["participants"][0]
-        others = activities["Chess Club"]["participants"][1:]
-        response = self.client.delete(
-            "/activities/Chess%20Club/signup", params={"email": email}
-        )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            response.json(), {"message": f"Unregistered {email} from Chess Club"}
-        )
-        self.assertEqual(
-            self.client.get("/activities").json()["Chess Club"]["participants"], others
-        )
-        self.assertEqual(
-            self.client.post(
-                "/activities/Chess%20Club/signup", params={"email": email}
-            ).status_code,
-            200,
-        )
-
-    def test_unknown_activity(self):
-        response = self.client.delete(
-            "/activities/Unknown/signup", params={"email": "student@example.com"}
-        )
-        self.assertEqual(response.status_code, 404)
-        self.assertEqual(response.json()["detail"], "Activity not found")
-
-    def test_missing_registration_does_not_change_participants(self):
-        original = deepcopy(activities)
-        response = self.client.delete(
-            "/activities/Chess%20Club/signup", params={"email": "unknown@example.com"}
-        )
-        self.assertEqual(response.status_code, 404)
-        self.assertEqual(
-            response.json()["detail"], "Student is not signed up for this activity"
-        )
-        self.assertEqual(activities, original)
+@pytest.fixture
+def client():
+    with TestClient(app_module.app) as test_client:
+        yield test_client
 
 
-if __name__ == "__main__":
-    unittest.main()
+@pytest.fixture
+def activity_data(monkeypatch):
+    data = deepcopy(app_module.activities)
+    monkeypatch.setattr(app_module, "activities", data)
+    return data
+
+
+def test_root_redirects_to_static_index(client):
+    # Arrange
+    path = "/"
+
+    # Act
+    response = client.get(path, follow_redirects=False)
+
+    # Assert
+    assert response.status_code == 307
+    assert response.headers["location"] == "/static/index.html"
+
+
+def test_get_activities_returns_available_activities(client, activity_data):
+    # Arrange
+    path = "/activities"
+
+    # Act
+    response = client.get(path)
+
+    # Assert
+    assert response.status_code == 200
+    assert response.json() == activity_data
+
+
+def test_signup_adds_participant_to_activity(client, activity_data):
+    # Arrange
+    activity_name = "Chess Club"
+    email = "new-member@mergington.edu"
+
+    # Act
+    response = client.post(
+        f"/activities/{activity_name}/signup",
+        params={"email": email},
+    )
+
+    # Assert
+    assert response.status_code == 200
+    assert response.json() == {
+        "message": f"Signed up {email} for {activity_name}"
+    }
+    assert activity_data[activity_name]["participants"][-1] == email
+
+
+def test_signup_returns_not_found_for_unknown_activity(client, activity_data):
+    # Arrange
+    activity_name = "Unknown Club"
+
+    # Act
+    response = client.post(
+        f"/activities/{activity_name}/signup",
+        params={"email": "student@mergington.edu"},
+    )
+
+    # Assert
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Activity not found"}
+
+
+def test_unregister_preserves_other_participants_and_allows_signup_again(
+    client, activity_data
+):
+    # Arrange
+    activity_name = "Chess Club"
+    email = activity_data[activity_name]["participants"][0]
+    other_participants = activity_data[activity_name]["participants"][1:]
+
+    # Act
+    response = client.delete(
+        f"/activities/{activity_name}/signup",
+        params={"email": email},
+    )
+    remaining_participants = client.get("/activities").json()[activity_name][
+        "participants"
+    ]
+    signup_response = client.post(
+        f"/activities/{activity_name}/signup",
+        params={"email": email},
+    )
+
+    # Assert
+    assert response.status_code == 200
+    assert response.json() == {
+        "message": f"Unregistered {email} from {activity_name}"
+    }
+    assert remaining_participants == other_participants
+    assert signup_response.status_code == 200
+
+
+def test_unregister_returns_not_found_for_unknown_activity(client, activity_data):
+    # Arrange
+    activity_name = "Unknown"
+    email = "student@example.com"
+
+    # Act
+    response = client.delete(
+        f"/activities/{activity_name}/signup",
+        params={"email": email},
+    )
+
+    # Assert
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Activity not found"
+
+
+def test_unregistering_missing_participant_does_not_change_activity(
+    client, activity_data
+):
+    # Arrange
+    activity_name = "Chess Club"
+    email = "unknown@example.com"
+    original_participants = activity_data[activity_name]["participants"].copy()
+
+    # Act
+    response = client.delete(
+        f"/activities/{activity_name}/signup",
+        params={"email": email},
+    )
+
+    # Assert
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Student is not signed up for this activity"
+    assert activity_data[activity_name]["participants"] == original_participants
